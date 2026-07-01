@@ -303,9 +303,46 @@ def process_pdf(pdf_path, cnpj_posto, mapa_paginas, output_path, log):
                 f"{n_tom_mark} CNPJs tomador tarjados, {n_tom_keep} mantidos")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = output_path.with_suffix(".tmp.pdf")
+    with open(tmp_path, "wb") as f:
+        writer.write(f)
+
+    log(f"    → Convertendo para PDF-imagem (texto incopiável)...")
+    _pdf_to_image_pdf(tmp_path, output_path, log)
+    tmp_path.unlink()
+    log(f"    → Salvo: {output_path.name}")
+
+
+def _pdf_to_image_pdf(input_path, output_path, log=None, dpi=200):
+    """Converte cada página em imagem e remonta como PDF sem texto selecionável."""
+    from pdf2image import convert_from_path
+    from pypdf import PdfWriter as PW, PdfReader as PR
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.lib.utils import ImageReader
+    import io
+
+    imgs = convert_from_path(str(input_path), dpi=dpi)
+    writer = PW()
+
+    for i, img in enumerate(imgs):
+        img_w_px, img_h_px = img.size
+        pg_w_pt = img_w_px * 72.0 / dpi
+        pg_h_pt = img_h_px * 72.0 / dpi
+
+        img_buf = io.BytesIO()
+        img.save(img_buf, format="JPEG", quality=95)
+        img_buf.seek(0)
+
+        buf = io.BytesIO()
+        c = rl_canvas.Canvas(buf, pagesize=(pg_w_pt, pg_h_pt))
+        c.drawImage(ImageReader(img_buf), 0, 0, width=pg_w_pt, height=pg_h_pt)
+        c.showPage()
+        c.save()
+        buf.seek(0)
+        writer.add_page(PR(buf).pages[0])
+
     with open(output_path, "wb") as f:
         writer.write(f)
-    log(f"    → Salvo: {output_path.name}")
 
 
 def run_processing(pasta_raiz, excel_path, log, on_done):
