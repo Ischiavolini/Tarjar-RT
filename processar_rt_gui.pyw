@@ -33,15 +33,48 @@ def digits(s): return DIGITS_RE.sub("", str(s))
 
 
 # ── Lógica de processamento ───────────────────────────────────────────────────
-def load_excel(path):
+def load_excel(path, log=None):
     import pandas as pd
+    import unicodedata
+
+    def _norm(s):
+        s = str(s).strip().upper()
+        s = "".join(c for c in unicodedata.normalize("NFKD", s)
+                    if not unicodedata.combining(c))
+        return s
+
     df = pd.read_excel(path, dtype=str)
-    df.columns = [c.strip().upper() for c in df.columns]
+    df.columns = [_norm(c) for c in df.columns]
+
+    if log:
+        log(f"  Colunas encontradas no Excel: {list(df.columns)}")
+
+    # Tenta achar a coluna de tomador (aceita variações comuns)
+    col_tomador = None
+    for cand in ("TOMADOR", "TOMADORES", "POSTO", "POSTOS"):
+        if cand in df.columns:
+            col_tomador = cand
+            break
+
+    col_cnpj = None
+    for cand in ("CNPJ", "CNPJ TOMADOR", "CNPJ DO TOMADOR"):
+        if cand in df.columns:
+            col_cnpj = cand
+            break
+
+    if col_tomador is None or col_cnpj is None:
+        raise ValueError(
+            f"Não encontrei as colunas TOMADOR e/ou CNPJ no Excel.\n"
+            f"Colunas disponíveis: {list(df.columns)}\n"
+            f"Renomeie as colunas do Excel para 'TOMADOR' e 'CNPJ', "
+            f"ou adicione a variação ao código."
+        )
+
     mapa = {}
     for _, row in df.iterrows():
-        tomador = str(row["TOMADOR"]).strip()
-        cnpj    = digits(str(row["CNPJ"]).strip())
-        if tomador and cnpj:
+        tomador = str(row[col_tomador]).strip()
+        cnpj    = digits(str(row[col_cnpj]).strip())
+        if tomador and tomador.lower() != "nan" and cnpj:
             mapa[tomador] = cnpj
     return mapa
 
@@ -63,22 +96,87 @@ def load_mapa_paginas(path):
     return mapa
 
 
-def get_tomador_cnpj(words):
+def get_tomadores_na_pagina(words):
+    """
+    Encontra TODAS as ocorrências de CNPJ de tomador na página — cabeçalho
+    ('Tomador: CNPJ' / 'Tomador: Sem Tomador') e rodapé ('Total do Tomador CNPJ').
+    Retorna lista de dicts {top, cnpj, value_words} ordenada por top.
+    """
+    achados = []
+    n = len(words)
     for i, w in enumerate(words):
         txt = w["text"]
-        if txt.startswith("Tomador:"):
+
+        # Cabeçalho — token único
+        if "Tomador" in txt and ":" in txt and txt != "Tomador:" and "Total" not in txt:
             m = CNPJ_RE.search(txt)
             if m:
-                return digits(m.group())
-            if i + 1 < len(words):
-                m = CNPJ_RE.match(words[i + 1]["text"])
-                if m:
-                    return digits(m.group())
-        if txt == "Tomador:" and i + 1 < len(words):
-            m = CNPJ_RE.match(words[i + 1]["text"])
+                achados.append({"top": w["top"], "cnpj": digits(m.group()),
+                                "value_words": [w]})
+                continue
+
+        eh_total_do = (i >= 2 and words[i-2]["text"] == "Total"
+                       and words[i-1]["text"] == "do")
+        if txt.rstrip(":") == "Tomador" and not eh_total_do and (
+                txt.endswith(":") or (i + 1 < n and words[i + 1]["text"] == ":")):
+            j = i + 1
+            if j < n and words[j]["text"] == ":":
+                j += 1
+            if j >= n:
+                continue
+            m = CNPJ_RE.search(words[j]["text"])
             if m:
-                return digits(m.group())
-    return None
+                achados.append({"top": w["top"], "cnpj": digits(m.group()),
+                                "value_words": [words[j]]})
+                continue
+            value_words = []
+            k = j
+            while k < n and abs(words[k]["top"] - w["top"]) < 2:
+                if words[k]["text"] in ("Comp.",):
+                    break
+                value_words.append(words[k])
+                k += 1
+                if len(value_words) >= 3:
+                    break
+            if value_words:
+                achados.append({"top": w["top"], "cnpj": None,
+                                "value_words": value_words})
+            continue
+
+        # Rodapé: 'Total' 'do' 'Tomador' CNPJ
+        if txt == "Total" and i + 3 < n:
+            if words[i + 1]["text"] == "do" and words[i + 2]["text"].rstrip(":") == "Tomador":
+                m = CNPJ_RE.search(words[i + 2]["text"])
+                if not m:
+                    m = CNPJ_RE.search(words[i + 3]["text"])
+                    value_token = words[i + 3]
+                else:
+                    value_token = words[i + 2]
+                if m:
+                    achados.append({"top": w["top"], "cnpj": digits(m.group()),
+                                    "value_words": [value_token]})
+
+    vistos = set()
+    unicos = []
+    for item in achados:
+        texto_valor = " ".join(vw["text"] for vw in item["value_words"])
+        chave = (round(item["top"], 1), item["cnpj"], texto_valor)
+        if chave not in vistos:
+            vistos.add(chave)
+            unicos.append(item)
+    unicos.sort(key=lambda x: x["top"])
+    return unicos
+
+
+def cnpj_para_linha(tomadores_pagina, top_cpf):
+    """Retorna o CNPJ do tomador vigente até a posição vertical do CPF."""
+    cnpj_atual = None
+    for item in tomadores_pagina:
+        if item["top"] <= top_cpf:
+            cnpj_atual = item["cnpj"]
+        else:
+            break
+    return cnpj_atual
 
 
 def visual_to_pdf_rect(x0v, topv, x1v, botv, pw_pdf, ph_pdf, rotation):
@@ -112,19 +210,19 @@ def find_files(pasta_posto):
     pdf_seg = [f for f in pasta_posto.glob("*.pdf")
                if re.search(r'\bRT\b', f.name, re.IGNORECASE)
                and re.search(r'\bSEG\b', f.name, re.IGNORECASE)
-               and 'MAPA' not in f.name.upper()]
+               and 'MAPA DE PAGINAS' not in f.name.upper()]
     pdf_ser = [f for f in pasta_posto.glob("*.pdf")
                if re.search(r'\bRT\b', f.name, re.IGNORECASE)
                and re.search(r'\bSER\b', f.name, re.IGNORECASE)
-               and 'MAPA' not in f.name.upper()]
+               and 'MAPA DE PAGINAS' not in f.name.upper()]
     txt_seg = [f for f in pasta_posto.glob("*.txt")
                if re.search(r'\bRT\b', f.name, re.IGNORECASE)
                and re.search(r'\bSEG\b', f.name, re.IGNORECASE)
-               and 'MAPA' in f.name.upper()]
+               and 'MAPA DE PAGINAS' in f.name.upper()]
     txt_ser = [f for f in pasta_posto.glob("*.txt")
                if re.search(r'\bRT\b', f.name, re.IGNORECASE)
                and re.search(r'\bSER\b', f.name, re.IGNORECASE)
-               and 'MAPA' in f.name.upper()]
+               and 'MAPA DE PAGINAS' in f.name.upper()]
     for pdf in pdf_seg:
         pares.append((pdf, txt_seg[0] if txt_seg else None, "SEG"))
     for pdf in pdf_ser:
@@ -149,8 +247,8 @@ def process_pdf(pdf_path, cnpj_posto, mapa_paginas, output_path, log):
 
             words = pp.extract_words(x_tolerance=1, y_tolerance=1,
                                      keep_blank_chars=False)
-            tomador_cnpj = get_tomador_cnpj(words)
-            cpfs_mapa    = mapa_paginas.get(page_num, set())
+            tomadores_pagina = get_tomadores_na_pagina(words)
+            cpfs_mapa        = mapa_paginas.get(page_num, set())
 
             rects_pdf = []
             n_mark = n_keep = 0
@@ -173,6 +271,23 @@ def process_pdf(pdf_path, cnpj_posto, mapa_paginas, output_path, log):
                     vx0, vtop, vx1, vbot, pw_pdf, ph_pdf, rotation)
                 rects_pdf.append((rx0, ry0, rx1, ry1))
 
+            # Tarja o próprio CNPJ/texto do tomador quando não bater
+            n_tom_mark = n_tom_keep = 0
+            for item in tomadores_pagina:
+                bate = (item["cnpj"] == cnpj_posto) if item["cnpj"] else False
+                if bate:
+                    n_tom_keep += 1
+                    continue
+                n_tom_mark += 1
+                for vw in item["value_words"]:
+                    vx0  = vw["x0"]
+                    vx1  = vw["x1"]
+                    vtop = vw["top"]    - _PAD_TOP
+                    vbot = vw["bottom"] + _PAD_BOTTOM
+                    rx0, ry0, rx1, ry1 = visual_to_pdf_rect(
+                        vx0, vtop, vx1, vbot, pw_pdf, ph_pdf, rotation)
+                    rects_pdf.append((rx0, ry0, rx1, ry1))
+
             if rects_pdf:
                 overlay = make_overlay(pw_pdf, ph_pdf, rects_pdf)
                 from pypdf import PdfReader as PR
@@ -180,8 +295,12 @@ def process_pdf(pdf_path, cnpj_posto, mapa_paginas, output_path, log):
                 qp.merge_page(ov_page)
 
             writer.add_page(qp)
-            status = "OK" if tomador_cnpj == cnpj_posto else "DIFERENTE"
-            log(f"    pág {page_num}: tomador={status} | {n_mark} tarjados, {n_keep} livres")
+            tomadores_str = ", ".join(
+                (c["cnpj"] or "SEM_TOMADOR") for c in tomadores_pagina
+            ) or "NENHUM"
+            log(f"    pág {page_num}: tomadores=[{tomadores_str}] | "
+                f"{n_mark} CPFs tarjados, {n_keep} livres | "
+                f"{n_tom_mark} CNPJs tomador tarjados, {n_tom_keep} mantidos")
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "wb") as f:
@@ -192,7 +311,7 @@ def process_pdf(pdf_path, cnpj_posto, mapa_paginas, output_path, log):
 def run_processing(pasta_raiz, excel_path, log, on_done):
     try:
         log("Carregando Excel...")
-        mapa_excel = load_excel(excel_path)
+        mapa_excel = load_excel(excel_path, log)
         log(f"  {len(mapa_excel)} postos carregados\n")
 
         subpastas = sorted([p for p in Path(pasta_raiz).iterdir() if p.is_dir()])
